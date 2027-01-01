@@ -1970,6 +1970,9 @@ return view.extend({
 					onSelectGroup: function(groupItem) {
 						self.showGroupDetailModal(groupItem, container, d);
 					},
+					onToggleClients: function() {
+						self.mountContent(container, d);
+					},
 					onGroupsChanged: function() {
 						self.mountContent(container, d);
 					}

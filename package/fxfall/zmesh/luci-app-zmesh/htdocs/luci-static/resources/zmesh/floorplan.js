@@ -1256,9 +1256,6 @@ function sideShared(rooms, rm, side) {
 	return false;
 }
 
-/* Assign one of six original pastel tones so rooms sharing a wall never
- * receive the same fill.  Purely procedural colouring of our own schematic
- * rectangles; no external floor plan image or tracing data is used. */
 function roomsShareWall(a, b) {
 	var eps = 2;
 	var horiz = (Math.abs((a.y + a.h) - b.y) < eps || Math.abs(a.y - (b.y + b.h)) < eps) &&
@@ -1268,9 +1265,7 @@ function roomsShareWall(a, b) {
 	return horiz || vert;
 }
 
-/* Room-kind hue preferences for the 8-tone Morandi palette (indices into
- * --zmesh-fp-tint0..7). Neighbouring rooms sharing a wall never reuse the same
- * tone, and the preferred hue of the room type is used as tie-breaker. */
+/* Prefer the room's usual colour when no neighbour already uses it. */
 var KIND_TONE = {
 	living: 0, dining: 0, bed: 1, bath: 6, kitchen: 7, study: 2,
 	balcony: 4, entry: 5, stairs: 5
@@ -1278,29 +1273,58 @@ var KIND_TONE = {
 
 function assignRoomTones(rooms) {
 	var list = Array.isArray(rooms) ? rooms : [];
-	var tones = new Array(list.length);
-	/* Larger rooms first so the dominant colour fills the open living areas. */
-	var order = list.map(function(r, i) {
-		return { i: i, area: (Number(r && r.w) || 0) * (Number(r && r.h) || 0) };
-	}).sort(function(a, b) { return b.area - a.area; });
-	order.forEach(function(entry) {
-		var i = entry.i, rm = list[i];
-		var pref = KIND_TONE[rm && rm.kind] != null ? KIND_TONE[rm.kind] : (i % 8);
-		var use = {};
-		list.forEach(function(o, j) {
-			if (j !== i && tones[j] != null && roomsShareWall(rm, o))
-				use[tones[j]] = (use[tones[j]] || 0) + 1;
-		});
-		var pick = pref, best = 1e9;
-		for (var k = 0; k < 8; k++) {
-			var cand = (pref + k) % 8;
-			var cost = use[cand] || 0;
-			if (cost < best) {
-				best = cost;
-				pick = cand;
+	var adj = list.map(function() { return []; });
+	list.forEach(function(rm, i) {
+		for (var j = 0; j < i; j++) {
+			if (roomsShareWall(rm, list[j])) {
+				adj[i].push(j);
+				adj[j].push(i);
 			}
-			if (cost === 0)
+		}
+	});
+
+	/* Peel smaller rooms first to colour larger ones first. Defer a
+	 * narrow hall with eight or more neighbours until one leaves. */
+	var rank = list.map(function(r, i) {
+		return { i: i, area: (Number(r && r.w) || 0) * (Number(r && r.h) || 0) };
+	}).sort(function(a, b) { return a.area - b.area || b.i - a.i; });
+	var degree = adj.map(function(edges) { return edges.length; });
+	var order = [];
+	while (order.length < list.length) {
+		var next = -1;
+		for (var k = 0; k < rank.length; k++) {
+			var i = rank[k].i;
+			if (degree[i] < 0)
+				continue;
+			if (next < 0 || degree[i] < degree[next])
+				next = i;
+			if (degree[i] < 8)
 				break;
+		}
+		order.push(next);
+		degree[next] = -1;
+		adj[next].forEach(function(j) {
+			if (degree[j] >= 0)
+				degree[j]--;
+		});
+	}
+
+	var tones = new Array(list.length);
+	order.reverse().forEach(function(i) {
+		var use = [0, 0, 0, 0, 0, 0, 0, 0];
+		adj[i].forEach(function(j) {
+			if (tones[j] != null)
+				use[tones[j]]++;
+		});
+		/* An overlapping draft may force a clash. Minimise it in that case. */
+		var pref = KIND_TONE[list[i] && list[i].kind];
+		if (typeof pref !== 'number')
+			pref = i % 8;
+		var pick = pref;
+		for (var k = 1; k < 8 && use[pick]; k++) {
+			var cand = (pref + k) % 8;
+			if (use[cand] < use[pick])
+				pick = cand;
 		}
 		tones[i] = pick;
 	});
@@ -1733,52 +1757,68 @@ function attachEditorRoomDrag(svg, opts) {
 		var rect = el.getBoundingClientRect();
 		return rect.width > 0 ? (rect.width / vw) : 1;
 	}
-	function flushMove() {
-		rafId = 0;
-		if (!active || !active.pending)
+	function flushMove(drag) {
+		if (!drag.pending)
 			return;
-		var p = active.pending;
-		active.pending = null;
-		var dx = (p.clientX - active.clientX) / active.scale;
-		var dy = (p.clientY - active.clientY) / active.scale;
-		if (!active.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3)
+		var p = drag.pending;
+		drag.pending = null;
+		var dx = (p.clientX - drag.clientX) / drag.scale;
+		var dy = (p.clientY - drag.clientY) / drag.scale;
+		if (!drag.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3)
 			return;
-		active.moved = true;
-		opts.onMove(active.rid, dx, dy);
+		drag.moved = true;
+		opts.onMove(drag.rid, dx, dy);
 	}
 	function onMove(ev) {
 		if (!active || (active.pointerId != null && ev.pointerId !== active.pointerId))
 			return;
 		active.pending = { clientX: ev.clientX, clientY: ev.clientY };
-		if (!rafId)
-			rafId = window.requestAnimationFrame(flushMove);
+		if (!rafId) {
+			rafId = window.requestAnimationFrame(function() {
+				rafId = 0;
+				if (active)
+					flushMove(active);
+			});
+		}
 		if (ev.cancelable)
 			ev.preventDefault();
 	}
-	function onUp(ev) {
-		if (!active || (ev && ev.pointerId != null && ev.pointerId !== active.pointerId))
-			return;
+	function finish(commit) {
+		var cur = active;
+		active = null;
 		if (rafId) {
 			window.cancelAnimationFrame(rafId);
 			rafId = 0;
 		}
-		flushMove();
-		var cur = active;
-		active = null;
-		stage.classList.remove('is-room-dragging');
-		if (cur.pointerId != null) {
-			try { stage.releasePointerCapture(cur.pointerId); } catch (e) {}
-		}
+		window.removeEventListener('pointerdown', onExtraTouch, { capture: true });
 		window.removeEventListener('pointermove', onMove);
 		window.removeEventListener('pointerup', onUp);
 		window.removeEventListener('pointercancel', onUp);
 		stage.removeEventListener('lostpointercapture', onUp);
+		stage.classList.remove('is-room-dragging');
+		if (cur.pointerId != null) {
+			try { stage.releasePointerCapture(cur.pointerId); } catch (e) {}
+		}
+		if (commit)
+			flushMove(cur);
 		if (typeof opts.onEnd === 'function')
-			opts.onEnd(cur.rid, cur.moved);
+			opts.onEnd(cur.rid, commit && cur.moved);
+	}
+	function onExtraTouch(ev) {
+		if (active && active.touch && ev.pointerType === 'touch' && ev.pointerId !== active.pointerId)
+			finish(false);
+	}
+	function onUp(ev) {
+		if (!active || (active.pointerId != null && ev.pointerId !== active.pointerId))
+			return;
+		/* Ignore a child losing implicit capture when the stage takes over. */
+		if (ev.type === 'lostpointercapture' && ev.target !== stage)
+			return;
+		finish(ev.type === 'pointerup');
 	}
 	Array.prototype.forEach.call(hits, function(hit) {
 		hit.addEventListener('pointerdown', function(ev) {
-			if (active || (ev.button !== undefined && ev.button !== 0))
+			if (active || ev.isPrimary === false || (ev.button !== undefined && ev.button !== 0))
 				return;
 			var rid = hit.getAttribute('data-editor-room-id');
 			if (!rid)
@@ -1792,6 +1832,7 @@ function attachEditorRoomDrag(svg, opts) {
 				clientY: ev.clientY,
 				scale: sc,
 				pointerId: ev.pointerId != null ? ev.pointerId : null,
+				touch: ev.pointerType === 'touch',
 				pending: null,
 				moved: false
 			};
@@ -1799,6 +1840,8 @@ function attachEditorRoomDrag(svg, opts) {
 			if (active.pointerId != null) {
 				try { stage.setPointerCapture(active.pointerId); } catch (e) {}
 			}
+			if (active.touch)
+				window.addEventListener('pointerdown', onExtraTouch, { capture: true });
 			window.addEventListener('pointermove', onMove, { passive: false });
 			window.addEventListener('pointerup', onUp);
 			window.addEventListener('pointercancel', onUp);

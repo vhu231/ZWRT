@@ -1266,27 +1266,56 @@ function roomsShareWall(a, b) {
 	return horiz || vert;
 }
 
+/* Peel rooms in reverse input order, deferring those with six or more
+ * remaining neighbours. In reverse peel order each room in a planar
+ * contact graph has at most five coloured neighbours. */
 function assignRoomTones(rooms) {
 	var list = Array.isArray(rooms) ? rooms : [];
-	var tones = [];
+	var adj = list.map(function() { return []; });
 	list.forEach(function(rm, i) {
-		var use = {};
-		list.forEach(function(o, j) {
-			if (j !== i && roomsShareWall(rm, o))
-				use[tones[j]] = (use[tones[j]] || 0) + 1;
-		});
-		var pick = i % 6, best = 7;
-		for (var k = 0; k < 6; k++) {
-			var cand = (pick + k) % 6;
-			var cost = use[cand] || 0;
-			if (cost < best) {
-				best = cost;
-				pick = cand;
+		for (var j = 0; j < i; j++) {
+			if (roomsShareWall(rm, list[j])) {
+				adj[i].push(j);
+				adj[j].push(i);
 			}
-			if (cost === 0)
+		}
+	});
+
+	var degree = adj.map(function(edges) { return edges.length; });
+	var order = [];
+	while (order.length < list.length) {
+		var next = -1;
+		for (var i = list.length - 1; i >= 0; i--) {
+			if (degree[i] < 0)
+				continue;
+			if (next < 0 || degree[i] < degree[next])
+				next = i;
+			if (degree[i] < 6)
 				break;
 		}
-		tones.push(pick);
+		order.push(next);
+		degree[next] = -1;
+		adj[next].forEach(function(j) {
+			if (degree[j] >= 0)
+				degree[j]--;
+		});
+	}
+
+	var tones = [];
+	order.reverse().forEach(function(i) {
+		var use = [0, 0, 0, 0, 0, 0];
+		adj[i].forEach(function(j) {
+			if (tones[j] != null)
+				use[tones[j]]++;
+		});
+		/* Overlapping previews may not be planar. Prefer the least used tone. */
+		var pick = i % 6;
+		for (var k = 1; k < 6 && use[pick]; k++) {
+			var cand = (i + k) % 6;
+			if (use[cand] < use[pick])
+				pick = cand;
+		}
+		tones[i] = pick;
 	});
 	return tones;
 }
@@ -1712,52 +1741,68 @@ function attachEditorRoomDrag(svg, opts) {
 		var rect = el.getBoundingClientRect();
 		return rect.width > 0 ? (rect.width / vw) : 1;
 	}
-	function flushMove() {
-		rafId = 0;
-		if (!active || !active.pending)
+	function flushMove(drag) {
+		if (!drag.pending)
 			return;
-		var p = active.pending;
-		active.pending = null;
-		var dx = (p.clientX - active.clientX) / active.scale;
-		var dy = (p.clientY - active.clientY) / active.scale;
-		if (!active.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3)
+		var p = drag.pending;
+		drag.pending = null;
+		var dx = (p.clientX - drag.clientX) / drag.scale;
+		var dy = (p.clientY - drag.clientY) / drag.scale;
+		if (!drag.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3)
 			return;
-		active.moved = true;
-		opts.onMove(active.rid, dx, dy);
+		drag.moved = true;
+		opts.onMove(drag.rid, dx, dy);
 	}
 	function onMove(ev) {
 		if (!active || (active.pointerId != null && ev.pointerId !== active.pointerId))
 			return;
 		active.pending = { clientX: ev.clientX, clientY: ev.clientY };
-		if (!rafId)
-			rafId = window.requestAnimationFrame(flushMove);
+		if (!rafId) {
+			rafId = window.requestAnimationFrame(function() {
+				rafId = 0;
+				if (active)
+					flushMove(active);
+			});
+		}
 		if (ev.cancelable)
 			ev.preventDefault();
 	}
-	function onUp(ev) {
-		if (!active || (ev && ev.pointerId != null && ev.pointerId !== active.pointerId))
-			return;
+	function finish(commit) {
+		var cur = active;
+		active = null;
 		if (rafId) {
 			window.cancelAnimationFrame(rafId);
 			rafId = 0;
 		}
-		flushMove();
-		var cur = active;
-		active = null;
-		stage.classList.remove('is-room-dragging');
-		if (cur.pointerId != null) {
-			try { stage.releasePointerCapture(cur.pointerId); } catch (e) {}
-		}
+		window.removeEventListener('pointerdown', onExtraTouch, { capture: true });
 		window.removeEventListener('pointermove', onMove);
 		window.removeEventListener('pointerup', onUp);
 		window.removeEventListener('pointercancel', onUp);
 		stage.removeEventListener('lostpointercapture', onUp);
+		stage.classList.remove('is-room-dragging');
+		if (cur.pointerId != null) {
+			try { stage.releasePointerCapture(cur.pointerId); } catch (e) {}
+		}
+		if (commit)
+			flushMove(cur);
 		if (typeof opts.onEnd === 'function')
-			opts.onEnd(cur.rid, cur.moved);
+			opts.onEnd(cur.rid, commit && cur.moved);
+	}
+	function onExtraTouch(ev) {
+		if (active && active.touch && ev.pointerType === 'touch' && ev.pointerId !== active.pointerId)
+			finish(false);
+	}
+	function onUp(ev) {
+		if (!active || (active.pointerId != null && ev.pointerId !== active.pointerId))
+			return;
+		/* Ignore a child losing implicit capture when the stage takes over. */
+		if (ev.type === 'lostpointercapture' && ev.target !== stage)
+			return;
+		finish(ev.type === 'pointerup');
 	}
 	Array.prototype.forEach.call(hits, function(hit) {
 		hit.addEventListener('pointerdown', function(ev) {
-			if (active || (ev.button !== undefined && ev.button !== 0))
+			if (active || ev.isPrimary === false || (ev.button !== undefined && ev.button !== 0))
 				return;
 			var rid = hit.getAttribute('data-editor-room-id');
 			if (!rid)
@@ -1771,6 +1816,7 @@ function attachEditorRoomDrag(svg, opts) {
 				clientY: ev.clientY,
 				scale: sc,
 				pointerId: ev.pointerId != null ? ev.pointerId : null,
+				touch: ev.pointerType === 'touch',
 				pending: null,
 				moved: false
 			};
@@ -1778,6 +1824,8 @@ function attachEditorRoomDrag(svg, opts) {
 			if (active.pointerId != null) {
 				try { stage.setPointerCapture(active.pointerId); } catch (e) {}
 			}
+			if (active.touch)
+				window.addEventListener('pointerdown', onExtraTouch, { capture: true });
 			window.addEventListener('pointermove', onMove, { passive: false });
 			window.addEventListener('pointerup', onUp);
 			window.addEventListener('pointercancel', onUp);
